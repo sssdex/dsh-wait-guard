@@ -15,6 +15,18 @@
 审查基线：`git diff 7995ba8..HEAD`。审查协议与提示词见 `dsh-sleep-guard` 的 `REVIEW.md`
 （同一子代理同时审两个仓库）。
 
+## 发布
+
+| 项 | 值 |
+| --- | --- |
+| fork | https://github.com/sssdex/dsh-wait-guard |
+| 分支 | `fix/wait-policy-p0p1` |
+| 补丁提交 | `6690621` |
+| 审查记录提交 | 本文件所在提交（分支头） |
+| upstream remote | https://github.com/Lion-Li-git/dsh-wait-guard |
+
+未向上游开 PR（按约定，用户明确要求时才开）。
+
 ## 审查结果
 
 - **第一轮**：审查者对 wait-guard 未报任何问题，确认 `tools/pre-execute` /
