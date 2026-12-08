@@ -436,3 +436,138 @@ test('other errors are untouched', () => {
 	const out = c.post(run(STATUS), { isError: true, content: [{ type: 'text', text: 'tool call aborted' }] });
 	assert.equal(out.kind, 'next');
 });
+
+// --- run_code deadline (P0-2) ---
+// `timeoutMs` is the program's own deadline: the turn is frozen for that long,
+// and a wait written in JavaScript is invisible to the command-text rules. The
+// cap is the deadline itself, not the program text, so it cannot be evaded by
+// writing the wait differently.
+// A program that does something, so the no-op counter stays out of the way.
+const PROGRAM = 'const t = Date.now(); process.stdout.write(String(t));';
+const program = (timeoutMs) => ({
+	name: 'run_code',
+	agent,
+	arguments: timeoutMs === undefined ? { code: PROGRAM } : { code: PROGRAM, timeoutMs }
+});
+
+test('run_code may not ask for more than the program deadline', () => {
+	const c = makeCtx();
+	const six = c.pre(program(600000));
+	assert.equal(six.kind, 'deny');
+	assert.match(six.reason, /run_code timeoutMs/);
+	assert.match(six.reason, /run_in_background: true/);
+	assert.equal(c.pre(program(180000)).kind, 'deny');
+	assert.equal(c.pre(program(120001)).kind, 'deny');
+	assert.equal(c.pre(program(120000)).kind, 'next');
+	assert.equal(c.pre(program(30000)).kind, 'next');
+	assert.equal(c.pre(program()).kind, 'next');
+});
+
+test('a malformed timeoutMs is not judged', () => {
+	const c = makeCtx();
+	for (const value of ['600000', null, NaN, -1]) {
+		const exec = { name: 'run_code', agent, arguments: { code: PROGRAM, timeoutMs: value } };
+		assert.equal(c.pre(exec).kind, 'next');
+	}
+});
+
+// --- wait_agent budget (P0-3) ---
+// `wait_agent` has no job to read: the wait is the turn sitting still. One call
+// may sit for a minute, and a turn may sit for a minute in total.
+const waitAgent = (timeout_ms) => ({
+	name: 'wait_agent',
+	agent,
+	arguments: timeout_ms === undefined ? {} : { timeout_ms }
+});
+
+test('wait_agent above the single-call ceiling is denied with end-turn advice', () => {
+	const c = makeCtx();
+	const denied = c.pre(waitAgent(600000));
+	assert.equal(denied.kind, 'deny');
+	assert.match(denied.reason, /End the turn; the subagent completion notice opens the next one\./);
+	assert.match(denied.reason, /Do not retry with a smaller timeout/);
+	assert.doesNotMatch(denied.reason, /job_output/);
+});
+
+test('the host default wait_agent is allowed', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(waitAgent()).kind, 'next');
+	assert.equal(c.pre(waitAgent(30000)).kind, 'next');
+});
+
+test('three 30 s waits exhaust the 60 s budget', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(waitAgent(30000)).kind, 'next');
+	assert.equal(c.pre(waitAgent(30000)).kind, 'next');
+	const third = c.pre(waitAgent(30000));
+	assert.equal(third.kind, 'deny');
+	assert.match(third.reason, /budget/);
+	assert.match(third.reason, /end the turn/i);
+});
+
+test('one 60 s wait fills the budget', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(waitAgent(60000)).kind, 'next');
+	assert.equal(c.pre(waitAgent(30000)).kind, 'deny');
+});
+
+test('a wait that returns at once costs no budget', () => {
+	const c = makeCtx();
+	const first = waitAgent(30000);
+	assert.equal(c.pre(first).kind, 'next');
+	assert.equal(c.post(first, { content: [{ type: 'text', text: 'done' }] }).kind, 'next');
+	const second = waitAgent(30000);
+	assert.equal(c.pre(second).kind, 'next');
+	assert.equal(c.post(second, { content: [] }).kind, 'next');
+	assert.equal(c.pre(waitAgent(30000)).kind, 'next');
+});
+
+test('the wait_agent ledger resets when its window has passed', () => {
+	// A negative window means "already expired" on every call, which makes the
+	// reset observable without waiting two minutes.
+	const c = makeCtx({ waitAgentWindowMs: -1 });
+	assert.equal(c.pre(waitAgent(60000)).kind, 'next');
+	assert.equal(c.pre(waitAgent(60000)).kind, 'next');
+});
+
+test('a configured ceiling and budget are honoured', () => {
+	const c = makeCtx({ waitAgentMaxMs: 10000 });
+	assert.equal(c.pre(waitAgent(10000)).kind, 'next');
+	assert.equal(c.pre(waitAgent(20000)).kind, 'deny');
+});
+
+// --- finished-job reads are results, not probes (P1-6) ---
+test('four reads of finished jobs are all allowed', () => {
+	const c = makeCtx(undefined, { done1: 'completed', done2: 'completed', done3: 'completed', done4: 'completed' });
+	for (const id of ['done1', 'done2', 'done3', 'done4']) {
+		assert.equal(c.pre(jobOut(id, { wait: false })).kind, 'next');
+	}
+});
+
+test('a finished-job read clears the streak, like a work call', () => {
+	const c = makeCtx(undefined, { run1: 'running', done1: 'completed' });
+	const poll = (n) => ({ name: 'job_output', agent, arguments: { job_id: 'run1', wait: false, note: n } });
+	assert.equal(c.pre(poll(1)).kind, 'next');
+	assert.equal(c.pre(poll(2)).kind, 'next');
+	assert.equal(c.pre(poll(3)).kind, 'next');
+	assert.equal(c.pre(jobOut('done1', { wait: false })).kind, 'next');
+	assert.equal(c.pre(poll(4)).kind, 'next');
+});
+
+test('four reads of a running job still deny the fourth', () => {
+	const c = makeCtx(undefined, { run1: 'running' });
+	for (let i = 0; i < 3; i += 1) assert.equal(c.pre(jobOut('run1', { wait: false })).kind, 'next');
+	const fourth = c.pre(jobOut('run1', { wait: false }));
+	assert.equal(fourth.kind, 'deny');
+	assert.match(fourth.reason, /status probe #4/);
+});
+
+test('a missing jobs service fails open and does not count', () => {
+	const handlers = new Map();
+	const ctx = { on: (name, fn) => handlers.set(name, fn), get: () => undefined };
+	apply(ctx, {});
+	const pre = (exec) => handlers.get('tools/pre-execute')(exec, () => ({ kind: 'next' }));
+	for (let i = 0; i < 6; i += 1) {
+		assert.equal(pre(jobOut('x', { wait: false })).kind, 'next');
+	}
+});

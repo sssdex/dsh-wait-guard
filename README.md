@@ -90,8 +90,19 @@ npm test
 
 `node --test` 覆盖：4 次探针拒绝与升级、工作命令重置、`run_code` 内有界等待不计探针、有界等待结束 job 后清零、首次读到 running job 的结束回合提醒（同一连击只提醒一次）、读到已结束 job 放行并清零、无 job id 的日志探针不提醒、直接 `job_output` / `pwsh`、嵌套 `pwsh` 超时、no-op 第 3 次拒绝与升级、常量 `return`（含注释行/模板/数字/布尔变体）识别为 no-op、计算返回与 `${...}` 插值不算、状态探针不重置 no-op 计数、no-op 第 2 次拒绝后的 cancel/followup、状态探针不 cancel、新 turn 重置两种计数、解析错误提示只加一次、deadline 提示仍生效。
 
+## 本 fork 的补丁（0.3.7）
+
+保留上游全部规则与测试，只补三处等待缺口；`npm test` 由 35 例增至 48 例，全绿。
+
+| 编号 | 缺口 | 改动 |
+| --- | --- | --- |
+| P0-2 | `run_code` 的 `timeoutMs` 可以到 600000，程序里的 JS 等待无人管 | `pre-execute` 里 `run_code` 的 `timeoutMs` 超过 `programDeadlineMs`（默认 120000）即拒绝，并指向 `pwsh({ run_in_background: true })` + 结束回合 |
+| P0-3 | `wait_agent` 只有单次上限、没有累计预算 | 单次 ≤ `waitAgentMaxMs`（60000，高于宿主默认 30000，不会拒掉默认调用）；每 agent 在 `waitAgentWindowMs`（120000）内累计 ≤ `waitAgentBudgetMs`（60000）；放行时先按请求额度预占，`post-execute` 按实际等待结算，已完成的子代理几乎不花钱；拒绝文案为「结束回合，完成通知开下一轮；不要用更小的 timeout 重试」 |
+| P1-6 | 读到已完成 job 的无等待 `job_output` 也被算作状态探针，多 job 收件时第 4 个被误拒 | 直接 `job_output` 先查 job 状态：非 `running` 视为取结果，不计探针并清零；`running` 才按探针计；job 服务缺失或查询失败时放行且不计数 |
+
 ## 版本
 
+- **0.3.7**（2026-12-08）：本 fork 的等待缺口补丁。`run_code timeoutMs` 超过程序截止时间即拒绝（P0-2）；`wait_agent` 增加单次上限 60s 与每 agent 120s 窗口内 60s 累计预算，放行时预占、返回时按实际结算（P0-3）；读到已结束 job 的 `job_output` 不再算状态探针，服务不可用时 fail open（P1-6）。详见上节。
 - **0.3.6**（2026-12-07）：补 `repository` 元数据（`git+https://github.com/Lion-Li-git/dsh-wait-guard.git`）和 `homepage`。原因：awesome-dsh-plugin 的 npm 映射脚本 `scripts/probe-npm.mjs` 只在 registry 包的 `repository` 指回同一个 GitHub 仓库时才把条目记成 npm；此前 package.json 没有该字段，所以市场条目一直是 `npm: null`、`install` 走 `github:...`。发布本版后，CI 全量探测或对 `Lion-Li-git/dsh-wait-guard` 的定向刷新即可把条目切到 npm。
 - **0.3.5**（2026-12-07）：状态探针三处修正。实证：session 563bde31 的 turn 22，模型查 running job（step 11）、读日志（12）、有界等待 20 秒拿到 completed（13），随后读结果的调用（14）被当成「探针 #4」拒绝——因为第 13 步的 `job_output({wait:true})` 也被算成了探针。现在：(1) 有界等待不算探针；(2) 第一次读到仍在运行的 job 时，结果后追加「别再轮询、结束回合等完成通知」；(3) 读到已结束的 job 视为取结果，不计入并清零。turn 23 的 4 连查同样只会先收到提醒，不再等到第 4 次才杀。
 - **0.3.4**（2026-12-03）：把「只返回常量」的 `run_code` 计入 no-op。实证：session 3d1cb045（Epirus-Web）当天 117 个 turn 里出现 59 次 `return "done";` 和 14 种变体（`return "ok"` / `return 1;` / `return "report"` 等），描述基本都是 `End`，集中在 turn 尾；0.3.2/0.3.3 的 `/^return;?$/` 只认裸 `return`，于是这些调用被判成「真实工作」，还反过来把 no-op 计数清零，只有 DSH 自带的「重复相同调用」提醒（第 3 次完全相同才触发）能停下来。现在字面量返回（字符串/数字/布尔/null/undefined/空数组/空对象，可带注释行）与裸 `return` 同格处理。

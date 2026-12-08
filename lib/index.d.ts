@@ -12,5 +12,8 @@ export interface WaitGuardConfig {
   probeLimit?: number;
   probeWindowMs?: number;
   noopLimit?: number;
+  waitAgentMaxMs?: number;
+  waitAgentBudgetMs?: number;
+  waitAgentWindowMs?: number;
 }
 export declare function apply(ctx: Context, config?: WaitGuardConfig): void;

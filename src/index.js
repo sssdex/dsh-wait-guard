@@ -52,7 +52,8 @@
 //
 // Config (all optional, milliseconds):
 //   perCallMaxMs, youngMs, totalBudgetMs, defaultWaitMs,
-//   slowProgramMs, programDeadlineMs, probeLimit, probeWindowMs, noopLimit
+//   slowProgramMs, programDeadlineMs, probeLimit, probeWindowMs, noopLimit,
+//   waitAgentMaxMs, waitAgentBudgetMs, waitAgentWindowMs
 
 const name = 'dsh-wait-guard';
 const inject = ['tools'];
@@ -66,7 +67,12 @@ const DEFAULTS = Object.freeze({
 	programDeadlineMs: 120000,
 	probeLimit: 4,
 	probeWindowMs: 120000,
-	noopLimit: 3
+	noopLimit: 3,
+	// A `wait_agent` has no job to read: waiting means sitting in the turn. One
+	// call may sit for a minute; a turn may sit for a minute in total.
+	waitAgentMaxMs: 60000,
+	waitAgentBudgetMs: 60000,
+	waitAgentWindowMs: 120000
 });
 
 const DEADLINE_HINT = '[wait-guard] execution deadline reached is run_code own program budget, not a limit on the task or on the command. The nested call was aborted at that deadline; whatever the command already did stays done. For anything that may outlive the program, do not nest it: call pwsh with run_in_background: true, then end the turn - the completion notice opens the next one.';
@@ -151,6 +157,15 @@ function apply(ctx, config) {
 	// exec -> job ids a bounded wait covered; post-execute clears the polling
 	// streak when that wait finished the job.
 	const waitJobs = new WeakMap();
+	// Per-agent `wait_agent` time: reserved when the call is allowed (so two
+	// calls in one step cannot both pass a check that only looks at what is
+	// already spent), then settled to the time actually spent. Keyed by the
+	// agent object itself, so the table dies with the agent instead of growing
+	// with session count.
+	const waitAgents = new WeakMap();
+	const waitRoot = { spent: 0, windowStart: 0 };
+	// exec -> the reservation a `wait_agent` call is holding.
+	const waitInflight = new WeakMap();
 
 	const argsOf = (exec) => {
 		const a = exec && exec.arguments;
@@ -165,6 +180,25 @@ function apply(ctx, config) {
 		const phase = exec && exec.agent && exec.agent.phase;
 		return phase && phase.kind === 'running' ? phase.turn : undefined;
 	};
+	// The `wait_agent` ledger of one agent, reset when its window has passed.
+	const waitStateOf = (exec) => {
+		const now = Date.now();
+		const agent = exec && exec.agent;
+		const scoped = agent !== null && (typeof agent === 'object' || typeof agent === 'function');
+		let st = scoped ? waitAgents.get(agent) : waitRoot;
+		if (!st || now - st.windowStart > cfg.waitAgentWindowMs) {
+			if (scoped) {
+				st = { spent: 0, windowStart: now };
+				waitAgents.set(agent, st);
+			} else {
+				st = waitRoot;
+				st.spent = 0;
+				st.windowStart = now;
+			}
+		}
+		return st;
+	};
+	const waitAgentDeny = (reason) => ({ kind: 'deny', reason });
 	const probeAt = (exec) => {
 		const key = probeKey(exec);
 		let st = probes.get(key);
@@ -347,7 +381,17 @@ function apply(ctx, config) {
 		const direct = exec.parent === undefined || exec.parent === null;
 		if (exec.name === 'job_output' && direct) {
 			if (a.wait === true) return null; // wait-guard owns bounded waits
-			return probeBump(exec, typeof a.job_id === 'string' && a.job_id.length > 0);
+			const id = typeof a.job_id === 'string' && a.job_id.length > 0 ? a.job_id : '';
+			if (!id) return probeBump(exec, false);
+			// Reading a finished job is collecting the result, not polling: the
+			// host asks for every relevant job to be collected before the final
+			// answer, and a session with several jobs used to have its fourth
+			// read denied as "status probe #4 with no new information". Only a
+			// running job has nothing new to tell. A missing jobs service or a
+			// failed lookup fails open - allowed, not counted.
+			const got = jobStatuses(exec, [id]);
+			if (got === null || got[0] === undefined) return probeBump(exec, false);
+			return probeBump(exec, got[0].status === 'running');
 		}
 		if (exec.name === 'pwsh' && direct) {
 			if (a.run_in_background === true) return null;
@@ -403,7 +447,41 @@ function apply(ctx, config) {
 				if (denied) return denied;
 			}
 			if (exec.name === 'run_code') {
+				// `timeoutMs` is the program's own deadline, not a budget the task
+				// may use. Nothing else runs until the program returns, so a call
+				// that asks for 600 s keeps the turn for ten minutes; the wait
+				// rules never saw it, because the wait is inside the JavaScript
+				// and not in a command line they read. Capping the deadline bounds
+				// that hold to two minutes without guessing at the program text.
+				const asked = argsOf(exec).timeoutMs;
+				if (typeof asked === 'number' && Number.isFinite(asked) && asked > cfg.programDeadlineMs) {
+					return {
+						kind: 'deny',
+						reason: '[wait-guard] run_code timeoutMs is the occupancy budget of one turn, ' + cfg.programDeadlineMs + 'ms. Got ' + asked + 'ms. For work that may take longer, start it with pwsh({ run_in_background: true }), then end the turn - the completion notice opens the next one.'
+					};
+				}
 				started.set(exec, Date.now());
+				return next();
+			}
+			if (exec.name === 'wait_agent') {
+				// The host's own default is 30 s, so the single-call ceiling must
+				// sit above it or the default call is refused (over-blocking).
+				const args = argsOf(exec);
+				const asked = typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms)
+					? args.timeout_ms
+					: cfg.defaultWaitMs;
+				if (asked > cfg.waitAgentMaxMs) {
+					return waitAgentDeny('[wait-guard] wait_agent takes at most ' + cfg.waitAgentMaxMs + 'ms in one call; got ' + asked + 'ms. End the turn; the subagent completion notice opens the next one. Do not retry with a smaller timeout, and do not split one wait into several calls.');
+				}
+				const st = waitStateOf(exec);
+				if (st.spent + asked > cfg.waitAgentBudgetMs) {
+					return waitAgentDeny('[wait-guard] wait_agent has already been given ' + Math.round(st.spent / 1000) + 's of this turn (budget ' + Math.round(cfg.waitAgentBudgetMs / 1000) + 's). Stop waiting: end the turn; the subagent completion notice opens the next one. Do not retry with a smaller timeout.');
+				}
+				// Reserve the ceiling now and settle to the time actually spent
+				// when the call returns, so a subagent that is already done costs
+				// nothing and two parallel calls cannot both pass the check.
+				st.spent += asked;
+				waitInflight.set(exec, { state: st, asked, t0: Date.now() });
 				return next();
 			}
 			if (exec.name === 'pwsh' && exec.parent !== undefined) {
@@ -460,6 +538,15 @@ function apply(ctx, config) {
 
 	ctx.on('tools/post-execute', (exec, result, next) => {
 		try {
+			if (exec.name === 'wait_agent') {
+				const rec = waitInflight.get(exec);
+				if (rec) {
+					waitInflight.delete(exec);
+					const held = Date.now() - rec.t0;
+					rec.state.spent = Math.max(0, rec.state.spent - rec.asked + held);
+				}
+				return next();
+			}
 			if (exec.name === 'job_output') {
 				const rec = inflight.get(exec);
 				if (rec) {
