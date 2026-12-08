@@ -1,0 +1,526 @@
+// dsh-wait-guard — bounded waiting and no-progress polling breaker for DeepSeek Harness.
+//
+// Why this exists (measured):
+//   * session b3a09167, 4 days: 59 job_output waits with wait: true, 5447 s of
+//     blocked turns (~91 min); 52 of them used timeout_ms: 115000 — the model
+//     treated the 120 s cap as a budget to sit just under, and looped.
+//   * session 04e0a3ef (Epirus-Web), 11-10/11-11: turn 18 asked "why is it taking
+//     50 min"; the model had the answer after 2 steps, then wrote "Answer now."
+//     and emitted a run_code call anyway — 47 times in 2.3 min (log tail /
+//     process check, same output) until the user pressed stop. turn 22 did 13
+//     tool-only steps after "what are you doing".
+//   * 7 run_code failures "Expected ',', got 'ident'" were all an unescaped
+//     backtick inside a JS template literal (PowerShell `t / `n, or Markdown
+//     backticks inside compress summaries). The error had no location.
+//
+// What it does, all through the host-plane tool pipeline:
+//   1. job_output with wait: true is a bounded probe: <= 20 s per call, only
+//      while the job is younger than 2 minutes, at most 40 s in total per job.
+//   2. A foreground pwsh nested in run_code may not declare a timeout above
+//      the program deadline — that command would be cut off mid-flight.
+//   3. run_code taking longer than 45 s, or dying on its deadline, gets a hint
+//      that says which budget that was and that long work belongs in the
+//      background.
+//   4. Four consecutive status probes (run_code/pwsh that only read job status,
+//      logs, processes or the clock; or a direct no-wait job_output) inside
+//      120 s are denied: answer from the state already known and end the turn.
+//      A work call resets the counter, so normal long tasks are untouched.
+//      When the first probe of a streak reads a job that is STILL RUNNING, its
+//      result gets a reminder to end the turn and wait for the completion
+//      notice instead of polling. A probe that reads a FINISHED job is the
+//      result, not a poll: it is not counted and resets the streak. A bounded
+//      job_output({wait:true}) inside run_code is a wait, never a probe; when
+//      it finishes the job it clears the streak so the next read is allowed.
+//   5. Three consecutive no-op run_code calls (a constant console.log, an empty
+//      program, a bare/constant return, or description "No-op") are denied:
+//      write the answer in text. A work call resets both counters; a status
+//      probe does not reset the no-op counter, so alternating the two cannot
+//      evade either one.
+//   6. A call whose name cannot be a tool name (whitespace, quotes, angle
+//      brackets or `=`) is denied before it reaches the registry. In long
+//      sessions the model copies the ACP message anchor into the call slot:
+//      `<acp tokens="2.1K" type="tool:bash">m00175</acp>` arrives as the tool
+//      name `acp tokens=`. That is message metadata, not a call; the denial
+//      says so and tells the model to finish with plain text.
+//   7. A JS parse error gets a hint naming unescaped backticks.
+//   8. After the second denial of either loop, the turn is cancelled and a
+//      synthetic user message asks for a text-only answer, so the model cannot
+//      keep emitting denied calls forever. One auto-recovery per 120 s.
+//      Bogus-name denials never cancel: the model recovers on the next step.
+//
+// Everything fails open: unknown tools, missing services, missing jobs.
+//
+// Config (all optional, milliseconds):
+//   perCallMaxMs, youngMs, totalBudgetMs, defaultWaitMs,
+//   slowProgramMs, programDeadlineMs, probeLimit, probeWindowMs, noopLimit
+
+const name = 'dsh-wait-guard';
+const inject = ['tools'];
+
+const DEFAULTS = Object.freeze({
+	perCallMaxMs: 20000,
+	youngMs: 120000,
+	totalBudgetMs: 40000,
+	defaultWaitMs: 30000,
+	slowProgramMs: 45000,
+	programDeadlineMs: 120000,
+	probeLimit: 4,
+	probeWindowMs: 120000,
+	noopLimit: 3
+});
+
+const DEADLINE_HINT = '[wait-guard] execution deadline reached is run_code own program budget, not a limit on the task or on the command. The nested call was aborted at that deadline; whatever the command already did stays done. For anything that may outlive the program, do not nest it: call pwsh with run_in_background: true, then end the turn - the completion notice opens the next one.';
+
+const NOOP_HINT = '[loop-guard] that program only printed a constant; it did nothing. If you were finishing, write the final answer as plain assistant text next - a turn ends with text, not with a token-only call. This shape is copied from earlier turns: do not repeat it.';
+
+function slowHint(sec, perCallMaxMs) {
+	return '[wait-guard] this program held the turn for ' + sec + 's of foreground work. Anything that long belongs in the background: start it with pwsh({ run_in_background: true }), then end the turn - the completion notice opens the next one. Foreground seconds are latency the user pays for, and the program deadline will kill anything past the default budget.';
+}
+
+// A program that only reads state: job status, logs, process list, clock.
+const STATUS_RE = /\bjob_output\s*\(|Get-CimInstance|Get-Date\b|Get-Content\b[^\n]*(\.log|-Tail)|Get-ChildItem\b[^\n]*(log|eps)|Select-String\b[^\n]*\.log|Get-Process\b|Wait-Process\b|Test-Path\b[^\n]*log/i;
+
+// A program that changes something: never counted as a status probe.
+const WORK_RE = /writeFileSync|writeFile\s*\(|appendFileSync|Set-Content|Add-Content|Out-File|Start-Process|git\s+(add|commit|checkout|push|reset|merge)|npm\s+(install|run)|node\s+tools\/|tools\.(write|edit)\s*\(|renameSync|copyFileSync|unlinkSync|mkdirSync/i;
+
+const PARSE_RE = /Expected ',', got 'ident'|Unexpected token|Invalid or unexpected token/i;
+
+// A bounded `job_output({ wait: true })` is a wait the wait rules own, not a
+// no-progress poll. Counting it as a status probe made the *next* call - the
+// one reading the result - the fourth probe and denied it (session 563bde31,
+// turn 22: step 13 waited 20 s and returned completed, step 14 was denied).
+const WAIT_JOB_RE = /job_output\s*\(\s*\{[^}]*\bwait\s*:\s*true/;
+// Job ids a probe reads. Used to tell "poll a running job" (no new
+// information, remind to end the turn) from "read a finished job" (the result
+// itself, never a no-progress probe).
+const JOB_ID_RE = /job_id\s*:\s*["']([^"']+)["']/g;
+
+const PROBE_HINT = '[loop-guard] that job is still running: polling it returns the same status, not the result. Stop polling and end this turn now - the job completion notice opens a new turn with the result. If there is other work, do that work now and read the job once after it has finished.';
+
+// A run_code that does nothing: description "No-op", an empty program, a
+// single constant console.log, or a bare/constant return. The last shape is the
+// turn-end ritual of long sessions (session 3d1cb045, 2026-12-03: 59
+// `return "done";` and 14 variants in 117 turns, always with description
+// "End"), and 0.3.2 treated it as work because `/^return;?$/` only matched a
+// bare return.
+const NOOP_DESC_RE = /^\s*no[\s-]?op\s*$/i;
+const CONST_LOG_RE = /^console\.log\(\s*(["'`])(.*)\1\s*\)\s*;?$/;
+// `return "done";`, `return 1;`, `return true;`, `return `ok`;`, `return [];`.
+// A literal-only return statement does no work; the returned constant becomes
+// the whole tool result ("done"), which is exactly what the absent-turn-end
+// calls produce.
+const CONST_RETURN_RE = /^return\b\s*(?:(["'])(?:\\.|(?!\1)[^\\])*\1|`(?:\\.|[^`\\$]|\$(?!\{))*`|[-+]?(?:\d+(?:\.\d+)?|\.\d+)|true|false|null|undefined|\[\s*\]|\{\s*\})\s*;?$/s;
+
+// No registered tool name can contain whitespace, a quote, an angle bracket or
+// `=`. A call that does is model text that leaked into the call slot: in long
+// sessions the ACP anchor <acp tokens="2.1K" type="tool:bash">m00175</acp>
+// arrives as the name `acp tokens=`, and a truncated bare `acp` is the same
+// tag. Both are message metadata, never tools.
+const BOGUS_NAME_RE = /[\s"'`<>=]/;
+const BOGUS_NAMES = new Set(['acp']);
+
+function bogusName(name) {
+	if (typeof name !== 'string') return false;
+	if (BOGUS_NAMES.has(name)) return true;
+	return BOGUS_NAME_RE.test(name);
+}
+
+function parseHint(code) {
+	const ticks = typeof code === 'string' ? (code.match(/`/g) || []).length : 0;
+	let hint =
+		'[loop-guard] This is a JavaScript parse error in the program text, not a task failure. ' +
+		'The most common cause on this deployment is an unescaped backtick inside a template literal: ' +
+		'PowerShell escapes like `t / `n, and Markdown backticks in a compress summary, close the JS template early. ' +
+		'Fix it by avoiding backticks in the program: use [char]9 for a tab, [Environment]::NewLine for a newline, ' +
+		'write the PowerShell to a temporary .ps1 and run that, or escape every backtick as \\` inside the template.';
+	if (ticks >= 2) hint += ' Your program contains ' + ticks + ' backtick characters; check each one inside a template literal.';
+	return hint;
+}
+
+function apply(ctx, config) {
+	const cfg = { ...DEFAULTS, ...(config || {}) };
+	const spent = new Map();
+	const inflight = new WeakMap();
+	const started = new WeakMap();
+	const probes = new Map();
+	const noops = new Map();
+	const recoveries = new Map();
+	const bogus = new Map();
+	// exec -> job ids the probe read at pre-execute time (only while running).
+	const probeJobs = new WeakMap();
+	// exec -> job ids a bounded wait covered; post-execute clears the polling
+	// streak when that wait finished the job.
+	const waitJobs = new WeakMap();
+
+	const argsOf = (exec) => {
+		const a = exec && exec.arguments;
+		if (!a) return {};
+		if (typeof a === 'string') {
+			try { return JSON.parse(a); } catch { return {}; }
+		}
+		return a;
+	};
+	const probeKey = (exec) => (exec && exec.agent && exec.agent.id) || 'root';
+	const currentTurn = (exec) => {
+		const phase = exec && exec.agent && exec.agent.phase;
+		return phase && phase.kind === 'running' ? phase.turn : undefined;
+	};
+	const probeAt = (exec) => {
+		const key = probeKey(exec);
+		let st = probes.get(key);
+		if (!st) {
+			st = { count: 0, lastAt: 0, denied: 0, hinted: false, turn: currentTurn(exec) };
+			probes.set(key, st);
+		}
+		return st;
+	};
+	const probeDenyReason = (st) =>
+		'[loop-guard] status probe #' + st.count + ' with no new information (job/log/process only). ' +
+		'Do not keep polling: answer the user now from the latest state you already have, say the job is still running, and end the turn. ' +
+		'If you must wait, end the turn - the completion notice opens the next one. Do not issue another status command this turn. ' +
+		( st.denied >= 2
+			? 'This is denial #' + st.denied + ': every further status probe this turn will be denied. Stop and answer in text.'
+			: '不要继续查，直接用已知状态回答并结束本轮。' );
+	const probeBump = (exec, isProbe) => {
+		const now = Date.now();
+		const st = probeAt(exec);
+		const turn = currentTurn(exec);
+		if (st.turn !== turn) {
+			st.count = 0;
+			st.denied = 0;
+			st.hinted = false;
+			st.turn = turn;
+		}
+		if (now - st.lastAt > cfg.probeWindowMs) {
+			st.count = 0;
+			st.denied = 0;
+			st.hinted = false;
+		}
+		st.lastAt = now;
+		if (!isProbe) {
+			st.count = 0;
+			st.denied = 0;
+			st.hinted = false;
+			return null;
+		}
+		st.count += 1;
+		if (st.count < cfg.probeLimit) return null;
+		st.denied += 1;
+		return { kind: 'deny', reason: probeDenyReason(st) };
+	};
+	const noopAt = (exec) => {
+		const key = probeKey(exec);
+		let st = noops.get(key);
+		if (!st) {
+			st = { count: 0, lastAt: 0, denied: 0, turn: currentTurn(exec) };
+			noops.set(key, st);
+		}
+		return st;
+	};
+	const noopDenyReason = (st) =>
+		'[loop-guard] no-op run_code #' + st.count + ': this program only prints a constant and does nothing. ' +
+		'Do not call run_code again; write the final answer in the assistant text now. ' +
+		( st.denied >= 2
+			? 'This is denial #' + st.denied + ': every further no-op call this turn will be denied.'
+			: '别再发空调用，直接输出文本回答。' );
+	const noopBump = (exec, isNoop) => {
+		const now = Date.now();
+		const st = noopAt(exec);
+		const turn = currentTurn(exec);
+		if (st.turn !== turn) {
+			st.count = 0;
+			st.denied = 0;
+			st.turn = turn;
+		}
+		if (now - st.lastAt > cfg.probeWindowMs) {
+			st.count = 0;
+			st.denied = 0;
+		}
+		st.lastAt = now;
+		if (!isNoop) {
+			st.count = 0;
+			st.denied = 0;
+			return null;
+		}
+		st.count += 1;
+		if (st.count < cfg.noopLimit) return null;
+		st.denied += 1;
+		if (st.denied >= 2) hardStop(exec);
+		return { kind: 'deny', reason: noopDenyReason(st) };
+	};
+	const hardStop = (exec) => {
+		const agent = exec && exec.agent;
+		if (!agent || typeof agent.cancel !== 'function') return;
+		try {
+			agent.cancel({ kind: 'hook', reason: 'loop-guard: repeated no-progress tool calls' }, { keepInbox: true });
+		} catch {
+			return;
+		}
+		const key = probeKey(exec);
+		const now = Date.now();
+		if (now - (recoveries.get(key) || 0) < cfg.probeWindowMs) return;
+		if (typeof agent.followup !== 'function') return;
+		recoveries.set(key, now);
+		try {
+			agent.followup({
+				id: globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function' ? globalThis.crypto.randomUUID() : 'loop-guard-' + now,
+				role: 'user',
+				content: [{
+					type: 'text',
+					text: '[loop-guard] 上一回合因连续无进展的工具调用被强制中止。现在只输出文字：直接回答用户上一条请求，不要再调用任何工具。'
+				}],
+				source: { kind: 'user' }
+			});
+		} catch {
+			// best effort; the cancel above already stopped the turn
+		}
+	};
+	const isNoop = (a) => {
+		const desc = typeof a.description === 'string' ? a.description : '';
+		if (NOOP_DESC_RE.test(desc)) return true;
+		const code = typeof a.code === 'string' ? a.code : '';
+		// Drop whole-line comments first: `// note` before `return "done";` must
+		// not hide the return from the constant-return matcher below.
+		const lines = code.split('\n').filter((line) => !line.trim().startsWith('//'));
+		const compact = lines.join('\n').replace(/\s+/g, ' ').trim();
+		if (!compact) return true;
+		if (/^return\s*;?$/i.test(compact)) return true;
+		if (CONST_RETURN_RE.test(compact)) return true;
+		return CONST_LOG_RE.test(compact);
+	};
+	// Distinct job ids a run_code program reads, in first-seen order.
+	const jobIdsOf = (code) => {
+		const ids = [];
+		JOB_ID_RE.lastIndex = 0;
+		let m;
+		while ((m = JOB_ID_RE.exec(code)) !== null) {
+			if (!ids.includes(m[1])) ids.push(m[1]);
+		}
+		return ids;
+	};
+	// Current job records for those ids; null when the jobs service or the
+	// lookup is unavailable (the caller then fails open and keeps counting).
+	const jobStatuses = (exec, ids) => {
+		const jobs = ctx.get('jobs');
+		if (!jobs) return null;
+		const out = [];
+		for (const id of ids) {
+			try {
+				out.push(jobs.get(id, exec.agent && exec.agent.id));
+			} catch {
+				return null;
+			}
+		}
+		return out;
+	};
+	// Returns a deny for a no-progress call, otherwise null.
+	const probeCheck = (exec) => {
+		const a = argsOf(exec);
+		if (exec.name === 'run_code') {
+			const code = typeof a.code === 'string' ? a.code : '';
+			if (!code || isNoop(a)) return noopBump(exec, true);
+			// A bounded wait is owned by the wait rules, not a no-progress poll.
+			if (WAIT_JOB_RE.test(code)) {
+				waitJobs.set(exec, jobIdsOf(code));
+				return null;
+			}
+			const ids = jobIdsOf(code);
+			let runningIds = [];
+			if (ids.length > 0) {
+				const got = jobStatuses(exec, ids);
+				// Unknown job ids fail open: leave the call counted as a probe.
+				if (got !== null && got.length === ids.length && got.every(Boolean)) {
+					// Reading a finished job is the result itself, never a poll: it
+					// also ends the polling streak, like a work call would.
+					if (got.every((job) => job.status !== 'running')) {
+						probeBump(exec, false);
+						return null;
+					}
+					runningIds = ids.filter((id, i) => got[i].status === 'running');
+				}
+			}
+			const probe = !WORK_RE.test(code) && STATUS_RE.test(code);
+			if (!probe) noopBump(exec, false); // real work resets the no-op count
+			if (probe && runningIds.length > 0) probeJobs.set(exec, runningIds);
+			return probeBump(exec, probe);
+		}
+		const direct = exec.parent === undefined || exec.parent === null;
+		if (exec.name === 'job_output' && direct) {
+			if (a.wait === true) return null; // wait-guard owns bounded waits
+			return probeBump(exec, typeof a.job_id === 'string' && a.job_id.length > 0);
+		}
+		if (exec.name === 'pwsh' && direct) {
+			if (a.run_in_background === true) return null;
+			const cmd = typeof a.command === 'string' ? a.command : '';
+			if (!cmd) return null;
+			const probe = !WORK_RE.test(cmd) && STATUS_RE.test(cmd);
+			if (!probe) noopBump(exec, false);
+			return probeBump(exec, probe);
+		}
+		if (exec.name === 'write' || exec.name === 'edit' || exec.name === 'apply_patch') {
+			probeBump(exec, false);
+			noopBump(exec, false);
+		}
+		return null;
+	};
+
+	// A name made of message markup cannot run. Deny it before dispatch so the
+	// model reads the real explanation instead of `unknown tool "acp tokens="`.
+	const bogusCheck = (exec) => {
+		if (!bogusName(exec && exec.name)) return null;
+		const now = Date.now();
+		const key = probeKey(exec);
+		let st = bogus.get(key);
+		const turn = currentTurn(exec);
+		if (!st) {
+			st = { count: 0, lastAt: 0, turn };
+			bogus.set(key, st);
+		}
+		if (st.turn !== turn) {
+			st.count = 0;
+			st.turn = turn;
+		}
+		if (now - st.lastAt > cfg.probeWindowMs) st.count = 0;
+		st.lastAt = now;
+		st.count += 1;
+		let reason =
+			'[loop-guard] `' + exec.name + '` is not a tool call: it is the opening of an ACP message tag - the ' +
+			'`<acp tokens="..." type="...">m00175</acp>` metadata that wraps a message in the transcript. ' +
+			'Those tags are read-only labels; they are never tools, and a tool call cannot deliver your reply. ' +
+			'Nothing ran. If you were finishing, write the answer as plain assistant text now: a turn ends with text, not with a tool call.';
+		if (st.count > 1) {
+			reason += ' This is bogus call #' + st.count + ' this turn. Do not copy the tag from earlier turns; write the final text now.';
+		}
+		return { kind: 'deny', reason };
+	};
+
+	ctx.on('tools/pre-execute', (exec, next) => {
+		try {
+			if (exec) {
+				const impossible = bogusCheck(exec);
+				if (impossible) return impossible;
+				const denied = probeCheck(exec);
+				if (denied) return denied;
+			}
+			if (exec.name === 'run_code') {
+				started.set(exec, Date.now());
+				return next();
+			}
+			if (exec.name === 'pwsh' && exec.parent !== undefined) {
+				const a = exec.arguments || {};
+				if (a.run_in_background === true) return next();
+				const t = typeof a.timeoutMs === 'number' ? a.timeoutMs : null;
+				if (t === null || t <= cfg.programDeadlineMs) return next();
+				return {
+					kind: 'deny',
+					reason: '[wait-guard] this foreground command asks for ' + t + 'ms inside run_code, whose own deadline defaults to ' + cfg.programDeadlineMs + 'ms. The program dies at that deadline and the command is aborted with it. Start it as a background job (run_in_background: true) and end the turn; a command that really finishes in seconds does not need a timeout above ' + cfg.programDeadlineMs + 'ms.'
+				};
+			}
+			if (exec.name !== 'job_output') return next();
+			const a = exec.arguments || {};
+			if (a.wait !== true) return next();
+			const id = a.job_id;
+			if (typeof id !== 'string' || id.length === 0) return next();
+			const jobs = ctx.get('jobs');
+			if (!jobs) return next();
+			let job;
+			try {
+				job = jobs.get(id, exec.agent && exec.agent.id);
+			} catch {
+				return next();
+			}
+			if (!job || job.status !== 'running') return next();
+			const timeout = typeof a.timeout_ms === 'number' ? a.timeout_ms : cfg.defaultWaitMs;
+			if (timeout > cfg.perCallMaxMs) {
+				return {
+					kind: 'deny',
+					reason: '[wait-guard] job_output wait: true accepts at most ' + cfg.perCallMaxMs + 'ms; got ' + timeout + 'ms. Pass timeout_ms <= ' + cfg.perCallMaxMs + ', or end the turn and let the completion notice open the next one.'
+				};
+			}
+			const age = Date.now() - job.startedAt;
+			if (age > cfg.youngMs) {
+				return {
+					kind: 'deny',
+					reason: '[wait-guard] job ' + id + ' has been running ' + Math.round(age / 1000) + 's: that is a long job. Do not wait on it. End the turn; its completion notice opens a new turn by itself.'
+				};
+			}
+			const used = spent.get(id) || 0;
+			if (used >= cfg.totalBudgetMs) {
+				return {
+					kind: 'deny',
+					reason: '[wait-guard] you already spent ' + Math.round(used / 1000) + 's waiting on ' + id + ' (budget ' + Math.round(cfg.totalBudgetMs / 1000) + 's). Stop reading it; end the turn.'
+				};
+			}
+			inflight.set(exec, { id, t0: Date.now() });
+			return next();
+		} catch {
+			return next();
+		}
+	});
+
+	ctx.on('tools/post-execute', (exec, result, next) => {
+		try {
+			if (exec.name === 'job_output') {
+				const rec = inflight.get(exec);
+				if (rec) {
+					inflight.delete(exec);
+					spent.set(rec.id, (spent.get(rec.id) || 0) + (Date.now() - rec.t0));
+				}
+				return next();
+			}
+			if (exec.name !== 'run_code') return next();
+			const began = started.get(exec);
+			if (began !== undefined) started.delete(exec);
+			const held = began === undefined ? 0 : Date.now() - began;
+			if (result && result.isError === true) {
+				const blocks = Array.isArray(result.content) ? result.content : [];
+				const text = blocks.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('');
+				if (PARSE_RE.test(text) && text.indexOf('[loop-guard]') < 0) {
+					return { kind: 'accept', content: [...blocks, { type: 'text', text: parseHint(argsOf(exec).code) }] };
+				}
+				if (!/execution deadline reached/.test(text)) return next();
+				return { kind: 'accept', content: [...blocks, { type: 'text', text: DEADLINE_HINT }] };
+			}
+			// A bounded wait that finished the job ends the polling streak: the
+			// next call reads the result, it is not a fourth no-progress probe.
+			const waited = waitJobs.get(exec);
+			waitJobs.delete(exec);
+			if (waited !== undefined && waited.length > 0) {
+				const got = jobStatuses(exec, waited);
+				if (got !== null && got.length === waited.length && got.every((job) => job && job.status !== 'running')) {
+					probeBump(exec, false);
+				}
+			}
+			// A probe that read a still-running job has nothing new to report.
+			// Remind once, on the first such probe of the streak, to end the turn
+			// and let the completion notice reopen it. Session 563bde31 polled a
+			// running job and the fourth call - the result read - was the one
+			// denied, because the bounded wait in between had been counted too.
+			const running = probeJobs.get(exec);
+			probeJobs.delete(exec);
+			if (running !== undefined && running.length > 0 && result && Array.isArray(result.content)) {
+				const st = probeAt(exec);
+				if (st.count === 1 && st.hinted !== true) {
+					st.hinted = true;
+					return { kind: 'accept', content: [...result.content, { type: 'text', text: PROBE_HINT }] };
+				}
+			}
+			// A no-op that succeeded produces only the constant ("ok", "done");
+			// without a correction the transcript records it as a working step,
+			// and long sessions copy it at every turn end (1d1d41c5: 109 calls
+			// across 67 of 124 turns). Attach the correction even when the call
+			// is under the deny limit.
+			if (result && Array.isArray(result.content) && isNoop(argsOf(exec))) {
+				return { kind: 'accept', content: [...result.content, { type: 'text', text: NOOP_HINT }] };
+			}
+			if (held > cfg.slowProgramMs && result && Array.isArray(result.content)) {
+				return { kind: 'accept', content: [...result.content, { type: 'text', text: slowHint(Math.round(held / 1000)) }] };
+			}
+			return next();
+		} catch {
+			return next();
+		}
+	});
+}
+
+export { apply, inject, name };

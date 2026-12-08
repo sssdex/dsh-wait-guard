@@ -1,0 +1,438 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { apply } from '../src/index.js';
+
+const jobs = { get: () => ({ status: 'running', startedAt: Date.now() }) };
+
+function makeCtx(config, jobTable) {
+	const jobService = jobTable === undefined
+		? jobs
+		: {
+			get: (id) => (Object.hasOwn(jobTable, id) ? { id, status: jobTable[id], startedAt: Date.now() } : undefined)
+		};
+	const handlers = new Map();
+	const ctx = {
+		on: (name, fn) => {
+			if (!handlers.has(name)) handlers.set(name, []);
+			handlers.get(name).push(fn);
+		},
+		get: (name) => (name === 'jobs' ? jobService : undefined)
+	};
+	apply(ctx, config);
+	const fire = (name, ...args) => {
+		const list = handlers.get(name) || [];
+		return list.length === 0 ? { kind: 'next' } : list[0](...args, () => ({ kind: 'next' }));
+	};
+	return {
+		pre: (exec) => fire('tools/pre-execute', exec),
+		post: (exec, result) => fire('tools/post-execute', exec, result)
+	};
+}
+
+const agent = { id: 'agent-1' };
+const run = (code, description = 'test') => ({ name: 'run_code', agent, arguments: { code, description } });
+const jobOut = (job_id, extra = {}) => ({ name: 'job_output', agent, arguments: { job_id, ...extra } });
+const pwsh = (command, extra = {}) => ({ name: 'pwsh', agent, arguments: { command, ...extra } });
+
+const STATUS = `const out = await tools.job_output({ job_id: "pwsh-abc" });
+console.log(out.job.status);`;
+const LOG = `const r = await tools.pwsh({
+  description: "Check logs",
+  command: String.raw\`
+Get-Date -Format "HH:mm:ss"
+Get-Content D:\\code\\x\\scratch\\run.log -Tail 20
+\`
+});
+console.log(r.stdout.text);`;
+const WORK = `const r = await tools.pwsh({
+  description: "Commit",
+  command: String.raw\`
+git -C D:\\code\\x add -A
+git -C D:\\code\\x commit -m "fix"
+\`
+});`;
+
+test('four consecutive status probes are denied, the fifth escalates', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(run(STATUS)).kind, 'next');
+	assert.equal(c.pre(run(LOG)).kind, 'next');
+	assert.equal(c.pre(run(STATUS)).kind, 'next');
+	const fourth = c.pre(run(LOG));
+	assert.equal(fourth.kind, 'deny');
+	assert.match(fourth.reason, /answer the user now/);
+	const fifth = c.pre(run(STATUS));
+	assert.equal(fifth.kind, 'deny');
+	assert.match(fifth.reason, /denial #2/);
+});
+
+test('a work call resets the probe counter', () => {
+	const c = makeCtx();
+	c.pre(run(STATUS));
+	c.pre(run(STATUS));
+	c.pre(run(STATUS));
+	assert.equal(c.pre(run(WORK)).kind, 'next');
+	assert.equal(c.pre(run(STATUS)).kind, 'next');
+});
+
+
+test('a bounded wait inside run_code is not a status probe', () => {
+	const c = makeCtx();
+	const poll = 'const a = await tools.job_output({ job_id: "j1" }); console.log(a.job.status);';
+	const wait = 'const a = await tools.job_output({ job_id: "j1", wait: true, timeout_ms: 20000 }); console.log(a.job.status);';
+	assert.equal(c.pre(run(poll)).kind, 'next');   // probe 1
+	assert.equal(c.pre(run(poll)).kind, 'next');   // probe 2
+	assert.equal(c.pre(run(wait)).kind, 'next');   // a wait, not counted
+	assert.equal(c.pre(run(poll)).kind, 'next');   // probe 3
+	const fourth = c.pre(run(poll));               // probe 4
+	assert.equal(fourth.kind, 'deny');
+	assert.match(fourth.reason, /status probe #4/);
+});
+
+test('a bounded wait that finishes the job clears the probe streak', () => {
+	const table = { j1: 'running' };
+	const c = makeCtx(undefined, table);
+	const poll = 'const a = await tools.job_output({ job_id: "j1" }); console.log(a.job.status);';
+	const wait = 'const a = await tools.job_output({ job_id: "j1", wait: true, timeout_ms: 20000 }); console.log(a.job.status);';
+	c.pre(run(poll));
+	c.pre(run(poll));
+	c.pre(run(poll));
+	const w = run(wait);
+	assert.equal(c.pre(w).kind, 'next');
+	table.j1 = 'completed';
+	c.post(w, { content: [{ type: 'text', text: 'completed' }] });
+	assert.equal(c.pre(run(poll)).kind, 'next'); // streak cleared: count 1, not deny
+});
+
+test('the first probe of a still-running job carries the end-turn reminder', () => {
+	const c = makeCtx(undefined, { j1: 'running' });
+	const code = 'const a = await tools.job_output({ job_id: "j1" }); console.log("J:", a.job.status);';
+	const exec = run(code, 'check job');
+	assert.equal(c.pre(exec).kind, 'next');
+	const out = c.post(exec, { content: [{ type: 'text', text: 'J: running' }] });
+	assert.equal(out.kind, 'accept');
+	const text = out.content.map((b) => b.text || '').join('');
+	assert.match(text, /still running/);
+	assert.match(text, /end this turn/);
+});
+
+test('the reminder is not repeated on the next probe of the same streak', () => {
+	const c = makeCtx(undefined, { j1: 'running' });
+	const code = 'const a = await tools.job_output({ job_id: "j1" }); console.log(a.job.status);';
+	const first = run(code, 'p');
+	c.pre(first);
+	assert.equal(c.post(first, { content: [{ type: 'text', text: 'running' }] }).kind, 'accept');
+	const second = run(code, 'p');
+	c.pre(second);
+	assert.equal(c.post(second, { content: [{ type: 'text', text: 'running' }] }).kind, 'next');
+});
+
+test('reading a finished job is not a no-progress probe and clears the streak', () => {
+	const c = makeCtx(undefined, { j1: 'running', j2: 'completed' });
+	const poll = (n) => `const a = await tools.job_output({ job_id: "j1" }); console.log(${n}, a.job.status);`;
+	const finished = 'const a = await tools.job_output({ job_id: "j2" }); console.log(a.job.status);';
+	assert.equal(c.pre(run(poll(1))).kind, 'next');
+	assert.equal(c.pre(run(poll(2))).kind, 'next');
+	assert.equal(c.pre(run(poll(3))).kind, 'next');
+	assert.equal(c.pre(run(finished)).kind, 'next'); // result read: not counted, resets
+	assert.equal(c.pre(run(poll(4))).kind, 'next');  // fresh streak
+});
+
+test('a log-only probe gets no end-turn reminder', () => {
+	const c = makeCtx(undefined, { j1: 'running' });
+	const code = 'const r = await tools.pwsh({ description: "tail", command: "Get-Content scratch/x.log -Tail 5" }); console.log(r.stdout.text);';
+	const exec = run(code, 'log');
+	assert.equal(c.pre(exec).kind, 'next');
+	assert.equal(c.post(exec, { content: [{ type: 'text', text: 'line' }] }).kind, 'next');
+});
+
+test('a plain read is not a status probe', () => {
+	const c = makeCtx();
+	const r = c.pre(run(`const r = await tools.read({ file_path: "D:\\\\x\\\\README.md" });
+console.log(r.lines.length);`));
+	assert.equal(r.kind, 'next');
+});
+
+test('direct no-wait job_output counts; wait:true is left to the wait rules', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(jobOut('j1')).kind, 'next');
+	assert.equal(c.pre(jobOut('j1')).kind, 'next');
+	assert.equal(c.pre(jobOut('j1')).kind, 'next');
+	assert.equal(c.pre(jobOut('j1')).kind, 'deny');
+	const c2 = makeCtx();
+	assert.equal(c2.pre(jobOut('j2', { wait: true, timeout_ms: 10000 })).kind, 'next');
+	const denied = c2.pre(jobOut('j2', { wait: true, timeout_ms: 30000 }));
+	assert.equal(denied.kind, 'deny');
+	assert.match(denied.reason, /accepts at most/);
+});
+
+test('direct pwsh status commands count; a work command resets', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(pwsh('Get-Date -Format HH:mm:ss')).kind, 'next');
+	assert.equal(c.pre(pwsh('Get-CimInstance Win32_Process')).kind, 'next');
+	assert.equal(c.pre(pwsh('Get-Content run.log -Tail 20')).kind, 'next');
+	assert.equal(c.pre(pwsh('Get-Date -Format HH:mm:ss')).kind, 'deny');
+	const c2 = makeCtx();
+	c2.pre(pwsh('Get-Date'));
+	c2.pre(pwsh('Get-Date'));
+	c2.pre(pwsh('Get-Date'));
+	assert.equal(c2.pre(pwsh('git add -A')).kind, 'next');
+	assert.equal(c2.pre(pwsh('Get-Date')).kind, 'next');
+});
+
+test('nested pwsh timeout above the program deadline is still denied', () => {
+	const c = makeCtx();
+	const denied = c.pre({ name: 'pwsh', agent, parent: {}, arguments: { command: 'x', timeoutMs: 600000 } });
+	assert.equal(denied.kind, 'deny');
+	assert.match(denied.reason, /foreground command asks for/);
+});
+
+test('three no-op run_code calls are denied, the fourth escalates', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(run('console.log("done");', 'No-op')).kind, 'next');
+	assert.equal(c.pre(run('console.log("final");', 'No-op')).kind, 'next');
+	const third = c.pre(run('console.log("answer");', 'No-op'));
+	assert.equal(third.kind, 'deny');
+	assert.match(third.reason, /no-op run_code #3/);
+	const fourth = c.pre(run('console.log("stop");', 'No-op'));
+	assert.equal(fourth.kind, 'deny');
+	assert.match(fourth.reason, /denial #2/);
+});
+
+test('a constant console.log is a no-op even without the No-op description', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(run('console.log("ok")')).kind, 'next');
+	assert.equal(c.pre(run("console.log('ready')")).kind, 'next');
+	assert.equal(c.pre(run('console.log(`done`)')).kind, 'deny');
+});
+
+test('an empty program and a No-op description are counted', () => {
+	const c = makeCtx();
+	c.pre(run(''));
+	c.pre(run('   '));
+	assert.equal(c.pre(run('const x = 1;', 'No-op')).kind, 'deny');
+});
+
+test('a work call resets the no-op counter', () => {
+	const c = makeCtx();
+	c.pre(run('console.log("done")'));
+	c.pre(run('console.log("done")'));
+	assert.equal(c.pre(run(WORK)).kind, 'next');
+	assert.equal(c.pre(run('console.log("done")')).kind, 'next');
+});
+
+test('a status probe between no-ops does not reset the no-op counter', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(run('console.log("done")')).kind, 'next');
+	assert.equal(c.pre(run(STATUS)).kind, 'next');
+	assert.equal(c.pre(run('console.log("done")')).kind, 'next');
+	assert.equal(c.pre(run('console.log("done")')).kind, 'deny');
+});
+
+test('the second no-op denial cancels the turn and queues one text-only followup', () => {
+	const seen = { cancel: 0, followup: 0, cause: null, message: null, opts: null };
+	const hard = {
+		id: 'hard-noop',
+		cancel: (cause, opts) => { seen.cancel++; seen.cause = cause; seen.opts = opts; },
+		followup: (message) => { seen.followup++; seen.message = message; }
+	};
+	const c = makeCtx();
+	const noop = (code) => ({ name: 'run_code', agent: hard, arguments: { code, description: 'No-op' } });
+	assert.equal(c.pre(noop('console.log("one")')).kind, 'next');
+	assert.equal(c.pre(noop('console.log("two")')).kind, 'next');
+	assert.equal(c.pre(noop('console.log("three")')).kind, 'deny');
+	assert.equal(seen.cancel, 0);
+	assert.equal(c.pre(noop('console.log("four")')).kind, 'deny');
+	assert.equal(seen.cancel, 1);
+	assert.equal(seen.cause.kind, 'hook');
+	assert.equal(seen.opts.keepInbox, true);
+	assert.equal(seen.followup, 1);
+	assert.equal(seen.message.role, 'user');
+	assert.match(seen.message.content[0].text, /上一回合/);
+	c.pre(noop('console.log("five")'));
+	assert.equal(seen.cancel, 2);
+	assert.equal(seen.followup, 1);
+});
+
+test('status probes deny but do not cancel the turn', () => {
+	const seen = { cancel: 0, followup: 0 };
+	const hard = {
+		id: 'hard-status',
+		phase: { kind: 'running', turn: 1 },
+		cancel: () => { seen.cancel++; },
+		followup: () => { seen.followup++; }
+	};
+	const c = makeCtx();
+	const probe = (code) => ({ name: 'run_code', agent: hard, arguments: { code } });
+	c.pre(probe(STATUS));
+	c.pre(probe(STATUS));
+	c.pre(probe(STATUS));
+	assert.equal(c.pre(probe(STATUS)).kind, 'deny');
+	assert.equal(c.pre(probe(STATUS)).kind, 'deny');
+	assert.equal(seen.cancel, 0);
+	assert.equal(seen.followup, 0);
+});
+
+test('a new turn resets the status-probe counter', () => {
+	const seen = { cancel: 0, followup: 0 };
+	const hard = {
+		id: 'turn-status',
+		phase: { kind: 'running', turn: 1 },
+		cancel: () => { seen.cancel++; },
+		followup: () => { seen.followup++; }
+	};
+	const c = makeCtx();
+	const probe = (code) => ({ name: 'run_code', agent: hard, arguments: { code } });
+	c.pre(probe(STATUS));
+	c.pre(probe(STATUS));
+	c.pre(probe(STATUS));
+	assert.equal(c.pre(probe(STATUS)).kind, 'deny');
+	hard.phase = { kind: 'running', turn: 2 };
+	assert.equal(c.pre(probe(STATUS)).kind, 'next');
+	assert.equal(seen.cancel, 0);
+});
+
+test('a new turn resets the no-op counter', () => {
+	const seen = { cancel: 0, followup: 0 };
+	const hard = {
+		id: 'turn-noop',
+		phase: { kind: 'running', turn: 1 },
+		cancel: () => { seen.cancel++; },
+		followup: () => { seen.followup++; }
+	};
+	const c = makeCtx();
+	const noop = (code) => ({ name: 'run_code', agent: hard, arguments: { code, description: 'No-op' } });
+	c.pre(noop('console.log("one")'));
+	c.pre(noop('console.log("two")'));
+	assert.equal(c.pre(noop('console.log("three")')).kind, 'deny');
+	hard.phase = { kind: 'running', turn: 2 };
+	assert.equal(c.pre(noop('console.log("four")')).kind, 'next');
+	assert.equal(seen.cancel, 0);
+});
+
+
+test('a constant return is a no-op: `return "done"` no longer resets the counter', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(run('return "done";', 'End')).kind, 'next');
+	assert.equal(c.pre(run('return "ok";', 'End')).kind, 'next');
+	const third = c.pre(run('return "final";', 'End'));
+	assert.equal(third.kind, 'deny');
+	assert.match(third.reason, /no-op run_code #3/);
+});
+
+test('constant-return variants are no-ops', () => {
+	const variants = ['return 1;', 'return true;', 'return null;', 'return undefined;',
+		'return `done`;', 'return "a\\"b";', 'return [];', 'return {};', 'return;'];
+	for (const code of variants) {
+		const c = makeCtx();
+		assert.equal(c.pre(run(code, 'End')).kind, 'next', code);
+	}
+});
+
+test('a comment line before a constant return does not hide it', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(run('// end of turn\nreturn "done";', 'End')).kind, 'next');
+	assert.equal(c.pre(run('// end\nreturn "ok";', 'End')).kind, 'next');
+	assert.match(c.pre(run('// last\nreturn "final";', 'End')).reason, /no-op run_code #3/);
+});
+
+test('returning a computed value or interpolating is not a no-op', () => {
+	const c = makeCtx();
+	const program = 'const r = await tools.read({ file_path: "D:\\\\x\\\\README.md" });\nreturn r.lines.length;';
+	for (let i = 0; i < 4; i++) assert.equal(c.pre(run(program, 'Read')).kind, 'next');
+	assert.equal(c.pre(run('return `x${1}`;', 'End')).kind, 'next');
+});
+
+
+test('an ACP tag emitted as a tool name is denied with the real reason', () => {
+	const c = makeCtx();
+	const out = c.pre({ name: 'acp tokens=', agent, arguments: {} });
+	assert.equal(out.kind, 'deny');
+	assert.match(out.reason, /ACP message tag/);
+	assert.match(out.reason, /plain assistant text/);
+});
+
+test('real tool names are not touched by the bogus-name guard', () => {
+	const c = makeCtx();
+	for (const n of ['acp_cache', 'mcp__github__create_pull_request', 'web_search', 'run_code']) {
+		assert.equal(c.pre({ name: n, agent, arguments: {} }).kind, 'next');
+	}
+});
+
+test('a repeated bogus name escalates inside one turn and resets on the next', () => {
+	const loop = { id: 'bogus-turn', phase: { kind: 'running', turn: 7 } };
+	const c = makeCtx();
+	const call = () => ({ name: 'acp tokens=', agent: loop, arguments: {} });
+	assert.equal(c.pre(call()).kind, 'deny');
+	const second = c.pre(call());
+	assert.match(second.reason, /bogus call #2/);
+	loop.phase = { kind: 'running', turn: 8 };
+	const reset = c.pre(call());
+	assert.equal(reset.kind, 'deny');
+	assert.doesNotMatch(reset.reason, /bogus call #2/);
+});
+
+
+test('a leading comment with real work is not counted as a no-op', () => {
+	const c = makeCtx();
+	const program = `// setup comment
+const r = await tools.read({ file_path: "D:\\\\x\\\\README.md" });
+console.log(r.lines.length);`;
+	for (let i = 0; i < 4; i++) assert.equal(c.pre(run(program, 'Read file')).kind, 'next');
+});
+
+test('a comment-only program is still a no-op', () => {
+	const c = makeCtx();
+	assert.equal(c.pre(run('// waiting for the job')).kind, 'next');
+	assert.equal(c.pre(run('// still waiting')).kind, 'next');
+	assert.match(c.pre(run('// nothing else')).reason, /no-op run_code #3/);
+});
+
+test('a successful no-op carries the correction hint', () => {
+	const c = makeCtx();
+	const out = c.post(run('console.log("ok")', 'noop'), { content: [{ type: 'text', text: 'ok' }] });
+	assert.equal(out.kind, 'accept');
+	const text = out.content.map((b) => b.text || '').join('');
+	assert.match(text, /only printed a constant/);
+	assert.match(text, /plain assistant text/);
+});
+
+test('a successful work result is untouched by the no-op hint', () => {
+	const c = makeCtx();
+	const out = c.post(run(WORK, 'Commit'), { content: [{ type: 'text', text: 'done' }] });
+	assert.equal(out.kind, 'next');
+});
+
+
+test('a JS parse error gets the backtick hint exactly once', () => {
+	const c = makeCtx();
+	const code = `const r = await tools.pwsh({
+  command: String.raw\`
+$rows = Import-Csv x.tsv -Delimiter "\`t"
+\`
+});`;
+	const result = { isError: true, content: [{ type: 'text', text: "Error: code run failed (exception): Expected ',', got 'ident'" }] };
+	const out = c.post(run(code), result);
+	assert.equal(out.kind, 'accept');
+	const text = out.content.map((b) => b.text || '').join('');
+	assert.match(text, /backtick/);
+	assert.match(text, /contains \d+ backtick characters/);
+	const again = c.post(run(code), { isError: true, content: out.content });
+	assert.equal(again.kind, 'next');
+});
+
+test('the execution-deadline hint still works', () => {
+	const c = makeCtx();
+	const out = c.post(run('console.log(1)'), {
+		isError: true,
+		content: [{ type: 'text', text: 'Error: code run failed (exception): execution deadline reached' }]
+	});
+	assert.equal(out.kind, 'accept');
+	const text = out.content.map((b) => b.text || '').join('');
+	assert.match(text, /\[wait-guard\] execution deadline reached/);
+});
+
+test('other errors are untouched', () => {
+	const c = makeCtx();
+	const out = c.post(run(STATUS), { isError: true, content: [{ type: 'text', text: 'tool call aborted' }] });
+	assert.equal(out.kind, 'next');
+});
