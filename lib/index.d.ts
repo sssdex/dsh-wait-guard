@@ -15,5 +15,7 @@ export interface WaitGuardConfig {
   waitAgentMaxMs?: number;
   waitAgentBudgetMs?: number;
   waitAgentWindowMs?: number;
+  runCodeBudgetMs?: number;
+  jobOutputTurnBudgetMs?: number;
 }
 export declare function apply(ctx: Context, config?: WaitGuardConfig): void;

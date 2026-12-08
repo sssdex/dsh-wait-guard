@@ -72,7 +72,14 @@ const DEFAULTS = Object.freeze({
 	// call may sit for a minute; a turn may sit for a minute in total.
 	waitAgentMaxMs: 60000,
 	waitAgentBudgetMs: 60000,
-	waitAgentWindowMs: 120000
+	waitAgentWindowMs: 120000,
+	// A turn has one occupancy budget, not one per call: five 2-minute programs
+	// in a row are ten minutes of a frozen turn even though every single call is
+	// under the per-call cap. Both are reserved before the call and settled to
+	// the time actually spent, so a program or wait that returns early costs
+	// almost nothing.
+	runCodeBudgetMs: 240000,
+	jobOutputTurnBudgetMs: 60000
 });
 
 const DEADLINE_HINT = '[wait-guard] execution deadline reached is run_code own program budget, not a limit on the task or on the command. The nested call was aborted at that deadline; whatever the command already did stays done. For anything that may outlive the program, do not nest it: call pwsh with run_in_background: true, then end the turn - the completion notice opens the next one.';
@@ -166,6 +173,12 @@ function apply(ctx, config) {
 	const waitRoot = { spent: 0, windowStart: 0 };
 	// exec -> the reservation a `wait_agent` call is holding.
 	const waitInflight = new WeakMap();
+	// Per-agent, per-turn occupancy. `run_code` program time and `job_output`
+	// waits are reserved before the call and settled to the time actually spent,
+	// so a turn cannot renew its budget by spending it in several small calls.
+	const turnLedgers = new Map();
+	// exec -> the reservation a `run_code` call is holding.
+	const runInflight = new WeakMap();
 
 	const argsOf = (exec) => {
 		const a = exec && exec.arguments;
@@ -181,20 +194,46 @@ function apply(ctx, config) {
 		return phase && phase.kind === 'running' ? phase.turn : undefined;
 	};
 	// The `wait_agent` ledger of one agent, reset when its window has passed.
+	// When the host exposes a turn, that turn is the window: a long turn cannot
+	// renew its budget by idling past `waitAgentWindowMs`, and a new turn starts
+	// from zero. Without a turn (older hosts, tests) the time window still
+	// applies, which keeps the shipped fail-open behavior.
 	const waitStateOf = (exec) => {
 		const now = Date.now();
 		const agent = exec && exec.agent;
 		const scoped = agent !== null && (typeof agent === 'object' || typeof agent === 'function');
+		const turn = currentTurn(exec);
 		let st = scoped ? waitAgents.get(agent) : waitRoot;
-		if (!st || now - st.windowStart > cfg.waitAgentWindowMs) {
-			if (scoped) {
-				st = { spent: 0, windowStart: now };
-				waitAgents.set(agent, st);
-			} else {
-				st = waitRoot;
+		if (!st) {
+			st = scoped ? { spent: 0, windowStart: now, turn } : waitRoot;
+			st.spent = 0;
+			st.windowStart = now;
+			st.turn = turn;
+			if (scoped) waitAgents.set(agent, st);
+			return st;
+		}
+		if (turn !== undefined) {
+			if (st.turn !== turn) {
 				st.spent = 0;
 				st.windowStart = now;
+				st.turn = turn;
 			}
+		} else if (now - st.windowStart > cfg.waitAgentWindowMs) {
+			st.spent = 0;
+			st.windowStart = now;
+		}
+		return st;
+	};
+	// The occupancy ledger of one turn, or null when the host does not expose a
+	// turn (fail open, as everywhere else).
+	const turnLedgerOf = (exec) => {
+		const turn = currentTurn(exec);
+		if (turn === undefined) return null;
+		const key = probeKey(exec);
+		let st = turnLedgers.get(key);
+		if (!st || st.turn !== turn) {
+			st = { turn, runCode: 0, jobOutput: 0 };
+			turnLedgers.set(key, st);
 		}
 		return st;
 	};
@@ -460,6 +499,22 @@ function apply(ctx, config) {
 						reason: '[wait-guard] run_code timeoutMs is the occupancy budget of one turn, ' + cfg.programDeadlineMs + 'ms. Got ' + asked + 'ms. For work that may take longer, start it with pwsh({ run_in_background: true }), then end the turn - the completion notice opens the next one.'
 					};
 				}
+				// The per-call cap bounds one program; the ledger bounds the turn.
+				// Five 2-minute programs are ten minutes of a frozen turn.
+				const ledger = turnLedgerOf(exec);
+				if (ledger !== null) {
+					const effective = typeof asked === 'number' && Number.isFinite(asked) && asked > 0
+						? asked
+						: cfg.programDeadlineMs;
+					if (ledger.runCode + effective > cfg.runCodeBudgetMs) {
+						return {
+							kind: 'deny',
+							reason: '[wait-guard] run_code has already been given ' + Math.round(ledger.runCode / 1000) + 's of program time this turn (budget ' + Math.round(cfg.runCodeBudgetMs / 1000) + 's). One turn cannot hold more foreground work: start the rest with pwsh({ run_in_background: true }), then end the turn - the completion notice opens the next one.'
+						};
+					}
+					ledger.runCode += effective;
+					runInflight.set(exec, { ledger, effective });
+				}
 				started.set(exec, Date.now());
 				return next();
 			}
@@ -529,7 +584,21 @@ function apply(ctx, config) {
 					reason: '[wait-guard] you already spent ' + Math.round(used / 1000) + 's waiting on ' + id + ' (budget ' + Math.round(cfg.totalBudgetMs / 1000) + 's). Stop reading it; end the turn.'
 				};
 			}
-			inflight.set(exec, { id, t0: Date.now() });
+			// The per-job budget bounds one job; the ledger bounds the turn, so
+			// collecting ten jobs for 20 s each is not 200 s of a frozen turn.
+			const ledger = turnLedgerOf(exec);
+			let reservation = null;
+			if (ledger !== null) {
+				if (ledger.jobOutput + timeout > cfg.jobOutputTurnBudgetMs) {
+					return {
+						kind: 'deny',
+						reason: '[wait-guard] job_output has already waited ' + Math.round(ledger.jobOutput / 1000) + 's this turn (budget ' + Math.round(cfg.jobOutputTurnBudgetMs / 1000) + 's). Stop waiting: end the turn; the completion notice opens the next one.'
+					};
+				}
+				ledger.jobOutput += timeout;
+				reservation = { ledger, timeout };
+			}
+			inflight.set(exec, { id, t0: Date.now(), reservation });
 			return next();
 		} catch {
 			return next();
@@ -551,7 +620,11 @@ function apply(ctx, config) {
 				const rec = inflight.get(exec);
 				if (rec) {
 					inflight.delete(exec);
-					spent.set(rec.id, (spent.get(rec.id) || 0) + (Date.now() - rec.t0));
+					const held = Date.now() - rec.t0;
+					spent.set(rec.id, (spent.get(rec.id) || 0) + held);
+					if (rec.reservation) {
+						rec.reservation.ledger.jobOutput = Math.max(0, rec.reservation.ledger.jobOutput - rec.reservation.timeout + held);
+					}
 				}
 				return next();
 			}
@@ -559,6 +632,11 @@ function apply(ctx, config) {
 			const began = started.get(exec);
 			if (began !== undefined) started.delete(exec);
 			const held = began === undefined ? 0 : Date.now() - began;
+			const runReserved = runInflight.get(exec);
+			if (runReserved) {
+				runInflight.delete(exec);
+				runReserved.ledger.runCode = Math.max(0, runReserved.ledger.runCode - runReserved.effective + held);
+			}
 			if (result && result.isError === true) {
 				const blocks = Array.isArray(result.content) ? result.content : [];
 				const text = blocks.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('');

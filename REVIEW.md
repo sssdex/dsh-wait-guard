@@ -1,4 +1,4 @@
-# 审查与验收记录（fork 0.3.7）
+# 审查与验收记录（fork 0.3.7 / 0.3.8）
 
 本 fork 只补 HANDOFF 第 4 节的等待缺口（P0-2 / P0-3 / P1-6），其余规则与行为沿用上游。
 
@@ -93,3 +93,17 @@ guard 生效。desktop profile 里两者都存在。
 
 DSH `>=0.2.0`、cordis `>=4`、Node `>=22.19`，无运行时依赖。新增配置项
 `waitAgentMaxMs` / `waitAgentBudgetMs` / `waitAgentWindowMs` 已补进 `lib/index.d.ts`。
+
+## 第二轮补漏（0.3.8）
+
+2026-12-08，在 0.3.7 之上补每回合累计缺口。基线 commit `f53ed98`，改动在工作区，未提交。
+
+| 缺口 | 改动 |
+| --- | --- |
+| `run_code` 单次上限挡不住连发：实测 5×120s=600s 全放行 | `runCodeBudgetMs`（240000）按 `agent.phase.turn` 建台账；pre 按请求额度预占，post 按实际耗时结算，跑得快的程序几乎不花钱 |
+| `wait_agent` 每 120s 时间窗重置，长回合可无限续 | 有 turn 时只按 turn 重置（同回合隔 200s 仍拒、新回合恢复）；无 turn 保留原 `waitAgentWindowMs`（fail open） |
+| `job_output` 只按 job id 记账，换新 job 可绕过 | `jobOutputTurnBudgetMs`（60000）每回合总量，预占 + 结算；原 per-job 预算保留 |
+
+测试 54/54（原 48 + 6）。两轮 BLOCK 全部落在 sleep-guard，wait-guard 的
+`src/index.js` / `test/index.test.mjs` 在两轮之间未改动；复审确认原 48 条未改判、
+无 turn 时 fail open、deny 不泄漏预占、`_accept.mjs` 28/28。

@@ -70,7 +70,14 @@ no-op 循环是第三层（session af4c3351，11-13）：
     probeLimit: 4            # 连续第几次状态探针开始拒绝
     probeWindowMs: 120000    # 探针/空调用计数窗口；超过就清零
     noopLimit: 3             # 连续第几次 no-op run_code 开始拒绝
+    waitAgentMaxMs: 60000    # wait_agent 单次上限
+    waitAgentBudgetMs: 60000 # wait_agent 每回合累计上限
+    waitAgentWindowMs: 120000 # 宿主不暴露 turn 时的回退窗口
+    runCodeBudgetMs: 240000  # run_code 每回合程序时间上限
+    jobOutputTurnBudgetMs: 60000 # job_output 每回合等待上限
 ```
+
+`runCodeBudgetMs` / `jobOutputTurnBudgetMs` 只在宿主提供 `agent.phase.turn` 时生效：每回合一份台账，调用前按请求额度预占、`post-execute` 按实际耗时结算，所以跑得快的程序或立刻返回的等待几乎不花钱。宿主不提供 turn 时这两项不启用（fail open），与原有单次上限、单 job 累计上限并存。
 
 ## 行为与副作用
 
@@ -88,20 +95,22 @@ no-op 循环是第三层（session af4c3351，11-13）：
 npm test
 ```
 
-`node --test` 覆盖：4 次探针拒绝与升级、工作命令重置、`run_code` 内有界等待不计探针、有界等待结束 job 后清零、首次读到 running job 的结束回合提醒（同一连击只提醒一次）、读到已结束 job 放行并清零、无 job id 的日志探针不提醒、直接 `job_output` / `pwsh`、嵌套 `pwsh` 超时、no-op 第 3 次拒绝与升级、常量 `return`（含注释行/模板/数字/布尔变体）识别为 no-op、计算返回与 `${...}` 插值不算、状态探针不重置 no-op 计数、no-op 第 2 次拒绝后的 cancel/followup、状态探针不 cancel、新 turn 重置两种计数、解析错误提示只加一次、deadline 提示仍生效。
+`node --test` 覆盖：4 次探针拒绝与升级、工作命令重置、`run_code` 内有界等待不计探针、有界等待结束 job 后清零、首次读到 running job 的结束回合提醒（同一连击只提醒一次）、读到已结束 job 放行并清零、无 job id 的日志探针不提醒、直接 `job_output` / `pwsh`、嵌套 `pwsh` 超时、no-op 第 3 次拒绝与升级、常量 `return`（含注释行/模板/数字/布尔变体）识别为 no-op、计算返回与 `${...}` 插值不算、状态探针不重置 no-op 计数、no-op 第 2 次拒绝后的 cancel/followup、状态探针不 cancel、新 turn 重置两种计数、解析错误提示只加一次、deadline 提示仍生效、每回合台账（`run_code` 2×120s 后第 3 次拒绝、快程序按实际结算、新 turn 重置、无 turn 时 fail open；`wait_agent` 同回合隔 200s 仍拒、新 turn 恢复；`job_output` 3×20s 后第 4 个拒绝、立即返回不占预算）。
 
-## 本 fork 的补丁（0.3.7）
+## 本 fork 的补丁（0.3.8）
 
-保留上游全部规则与测试，只补三处等待缺口；`npm test` 由 35 例增至 48 例，全绿。
+保留上游全部规则与测试，只补等待缺口；`npm test` 由 35 例增至 54 例，全绿。
 
 | 编号 | 缺口 | 改动 |
 | --- | --- | --- |
 | P0-2 | `run_code` 的 `timeoutMs` 可以到 600000，程序里的 JS 等待无人管 | `pre-execute` 里 `run_code` 的 `timeoutMs` 超过 `programDeadlineMs`（默认 120000）即拒绝，并指向 `pwsh({ run_in_background: true })` + 结束回合 |
-| P0-3 | `wait_agent` 只有单次上限、没有累计预算 | 单次 ≤ `waitAgentMaxMs`（60000，高于宿主默认 30000，不会拒掉默认调用）；每 agent 在 `waitAgentWindowMs`（120000）内累计 ≤ `waitAgentBudgetMs`（60000）；放行时先按请求额度预占，`post-execute` 按实际等待结算，已完成的子代理几乎不花钱；拒绝文案为「结束回合，完成通知开下一轮；不要用更小的 timeout 重试」 |
+| P0-3 | `wait_agent` 只有单次上限、没有累计预算 | 单次 ≤ `waitAgentMaxMs`（60000，高于宿主默认 30000，不会拒掉默认调用）；每回合累计 ≤ `waitAgentBudgetMs`（60000），宿主不暴露 turn 时退回 `waitAgentWindowMs`（120000）时间窗；放行时先按请求额度预占，`post-execute` 按实际等待结算，已完成的子代理几乎不花钱；拒绝文案为「结束回合，完成通知开下一轮；不要用更小的 timeout 重试」 |
 | P1-6 | 读到已完成 job 的无等待 `job_output` 也被算作状态探针，多 job 收件时第 4 个被误拒 | 直接 `job_output` 先查 job 状态：非 `running` 视为取结果，不计探针并清零；`running` 才按探针计；job 服务缺失或查询失败时放行且不计数 |
+| 每回合台账 | 单次上限挡不住连发：5 次 120s 的 `run_code` 共 600s；`wait_agent` 每 120s 窗口重置可无限续；`job_output` 只按 job id 记账，换新 job 就重新开始 | 新增 `runCodeBudgetMs`（240000）与 `jobOutputTurnBudgetMs`（60000）：按 `agent.phase.turn` 建台账，预占 + 按实际结算；`wait_agent` 在宿主有 turn 时改为「同回合不重置、新回合清零」。无 turn 时全部 fail open，原有 48 例不受影响 |
 
 ## 版本
 
+- **0.3.8**（2026-12-08）：每回合占用台账。`run_code` 每回合累计程序时间 240s、`job_output` 每回合累计等待 60s，按请求额度预占、按实际耗时结算；`wait_agent` 在同一回合内不再随时间窗重置预算。新增配置 `runCodeBudgetMs` / `jobOutputTurnBudgetMs`；无 `agent.phase.turn` 的宿主保持原行为。测试 54 例。
 - **0.3.7**（2026-12-08）：本 fork 的等待缺口补丁。`run_code timeoutMs` 超过程序截止时间即拒绝（P0-2）；`wait_agent` 增加单次上限 60s 与每 agent 120s 窗口内 60s 累计预算，放行时预占、返回时按实际结算（P0-3）；读到已结束 job 的 `job_output` 不再算状态探针，服务不可用时 fail open（P1-6）。详见上节。
 - **0.3.6**（2026-12-07）：补 `repository` 元数据（`git+https://github.com/Lion-Li-git/dsh-wait-guard.git`）和 `homepage`。原因：awesome-dsh-plugin 的 npm 映射脚本 `scripts/probe-npm.mjs` 只在 registry 包的 `repository` 指回同一个 GitHub 仓库时才把条目记成 npm；此前 package.json 没有该字段，所以市场条目一直是 `npm: null`、`install` 走 `github:...`。发布本版后，CI 全量探测或对 `Lion-Li-git/dsh-wait-guard` 的定向刷新即可把条目切到 npm。
 - **0.3.5**（2026-12-07）：状态探针三处修正。实证：session 563bde31 的 turn 22，模型查 running job（step 11）、读日志（12）、有界等待 20 秒拿到 completed（13），随后读结果的调用（14）被当成「探针 #4」拒绝——因为第 13 步的 `job_output({wait:true})` 也被算成了探针。现在：(1) 有界等待不算探针；(2) 第一次读到仍在运行的 job 时，结果后追加「别再轮询、结束回合等完成通知」；(3) 读到已结束的 job 视为取结果，不计入并清零。turn 23 的 4 连查同样只会先收到提醒，不再等到第 4 次才杀。

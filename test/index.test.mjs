@@ -571,3 +571,76 @@ test('a missing jobs service fails open and does not count', () => {
 		assert.equal(pre(jobOut('x', { wait: false })).kind, 'next');
 	}
 });
+
+// --- per-turn occupancy ledger ---
+// A per-call cap bounds one program or one wait; the ledger bounds the turn.
+// Five 2-minute programs in a row, or ten 20 s job waits, are a frozen turn even
+// though every single call is under its own cap.
+const turnRun = (a, timeoutMs) => ({ name: 'run_code', agent: a, arguments: { code: PROGRAM, timeoutMs } });
+const turnWait = (a, id) => ({ name: 'job_output', agent: a, arguments: { job_id: id, wait: true, timeout_ms: 20000 } });
+
+test('run_code is bounded by one turn budget, not one call', () => {
+	const a = { id: 'turn-rc', phase: { kind: 'running', turn: 1 } };
+	const c = makeCtx();
+	assert.equal(c.pre(turnRun(a, 120000)).kind, 'next');
+	assert.equal(c.pre(turnRun(a, 120000)).kind, 'next');
+	const third = c.pre(turnRun(a, 120000));
+	assert.equal(third.kind, 'deny');
+	assert.match(third.reason, /program time this turn/);
+	assert.match(third.reason, /run_in_background: true/);
+	// A new turn starts from zero.
+	a.phase = { kind: 'running', turn: 2 };
+	assert.equal(c.pre(turnRun(a, 120000)).kind, 'next');
+});
+
+test('a run_code that returns quickly costs only the time it held', () => {
+	const a = { id: 'turn-rc-fast', phase: { kind: 'running', turn: 1 } };
+	const c = makeCtx();
+	for (let i = 0; i < 5; i += 1) {
+		const exec = turnRun(a, 120000);
+		assert.equal(c.pre(exec).kind, 'next');
+		assert.equal(c.post(exec, { content: [{ type: 'text', text: 'ok' }] }).kind, 'next');
+	}
+});
+
+test('without a turn the run_code ledger fails open', () => {
+	const c = makeCtx();
+	for (let i = 0; i < 5; i += 1) assert.equal(c.pre(program(120000)).kind, 'next');
+});
+
+test('wait_agent cannot renew its budget by idling inside one turn', () => {
+	const a = { id: 'turn-wa', phase: { kind: 'running', turn: 1 } };
+	const c = makeCtx();
+	assert.equal(c.pre({ name: 'wait_agent', agent: a, arguments: { timeout_ms: 60000 } }).kind, 'next');
+	const realNow = Date.now;
+	try {
+		// Past waitAgentWindowMs: the time window alone would reset the budget.
+		Date.now = () => realNow() + 200000;
+		const second = { name: 'wait_agent', agent: a, arguments: { timeout_ms: 60000 } };
+		assert.equal(c.pre(second).kind, 'deny');
+		// The next turn is a new window.
+		a.phase = { kind: 'running', turn: 2 };
+		assert.equal(c.pre({ name: 'wait_agent', agent: a, arguments: { timeout_ms: 60000 } }).kind, 'next');
+	} finally {
+		Date.now = realNow;
+	}
+});
+
+test('job_output waits share one turn budget', () => {
+	const a = { id: 'turn-jo', phase: { kind: 'running', turn: 1 } };
+	const c = makeCtx(undefined, { d1: 'running', d2: 'running', d3: 'running', d4: 'running' });
+	for (const id of ['d1', 'd2', 'd3']) assert.equal(c.pre(turnWait(a, id)).kind, 'next');
+	const fourth = c.pre(turnWait(a, 'd4'));
+	assert.equal(fourth.kind, 'deny');
+	assert.match(fourth.reason, /job_output has already waited/);
+});
+
+test('a job_output wait that returns at once costs no turn budget', () => {
+	const a = { id: 'turn-jo-fast', phase: { kind: 'running', turn: 1 } };
+	const c = makeCtx(undefined, { d1: 'running', d2: 'running', d3: 'running', d4: 'running' });
+	for (const id of ['d1', 'd2', 'd3', 'd4']) {
+		const exec = turnWait(a, id);
+		assert.equal(c.pre(exec).kind, 'next');
+		assert.equal(c.post(exec, { content: [] }).kind, 'next');
+	}
+});
